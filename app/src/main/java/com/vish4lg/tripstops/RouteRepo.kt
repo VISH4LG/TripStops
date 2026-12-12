@@ -12,7 +12,12 @@ import java.util.Locale
 
 object RouteRepo {
     private const val UA = "TripStops/1.0 (personal Android app)"
-    private val OVERPASS = listOf("https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter")
+    private val OVERPASS = listOf(
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.private.coffee/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter",
+        "https://overpass.openstreetmap.fr/api/interpreter"
+    )
 
     data class Place(val name: String, val pos: LatLon)
 
@@ -42,7 +47,7 @@ object RouteRepo {
         samples.add(route.last())
         val types = if (villages) "city|town|village" else "city|town"
         val all = mutableListOf<JSONObject>()
-        val chunks = samples.chunked(25)
+        val chunks = samples.chunked(15)
         for ((ci, ch) in chunks.withIndex()) {
             val pts = if (ci > 0) listOf(chunks[ci - 1].last()) + ch else ch
             val poly = pts.joinToString(",") { String.format(Locale.US, "%.5f,%.5f", it.lat, it.lon) }
@@ -66,14 +71,23 @@ object RouteRepo {
     }
 
     private fun overpass(q: String): JSONObject {
+        var err = ""
         repeat(2) { round ->
             for (u in OVERPASS) {
-                val body = runCatching { http(u, q) }.getOrNull()?.trim()
-                if (body != null && body.startsWith("{")) return JSONObject(body)
+                try {
+                    val body = http(u, q).trim()
+                    if (body.startsWith("{")) {
+                        val j = JSONObject(body)
+                        val remark = j.optString("remark")
+                        if (remark.isNotBlank() && j.optJSONArray("elements")?.length() == 0) { err = remark.take(120); continue }
+                        return j
+                    }
+                    err = body.replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim().take(120)
+                } catch (e: Exception) { err = e.message ?: e.javaClass.simpleName }
             }
-            if (round == 0) Thread.sleep(2000)
+            if (round == 0) Thread.sleep(2500)
         }
-        throw IOException("Town lookup server is busy, try again in a minute")
+        throw IOException("Town lookup failed: $err")
     }
 
     private fun densify(pts: List<LatLon>, step: Double): List<LatLon> {
@@ -99,7 +113,7 @@ object RouteRepo {
 
     private fun http(url: String, form: String? = null): String {
         val c = URL(url).openConnection() as HttpURLConnection
-        c.setRequestProperty("User-Agent", UA); c.connectTimeout = 15_000; c.readTimeout = 90_000
+        c.setRequestProperty("User-Agent", UA); c.setRequestProperty("Accept", "*/*"); c.connectTimeout = 15_000; c.readTimeout = 90_000
         try {
             if (form != null) {
                 c.requestMethod = "POST"; c.doOutput = true
