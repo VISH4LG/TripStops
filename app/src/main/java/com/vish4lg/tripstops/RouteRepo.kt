@@ -1,0 +1,99 @@
+package com.vish4lg.tripstops
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.Locale
+
+object RouteRepo {
+    private const val UA = "TripStops/1.0 (personal Android app)"
+    private val OVERPASS = listOf("https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter")
+
+    data class Place(val name: String, val pos: LatLon)
+
+    suspend fun search(q: String): List<Place> = withContext(Dispatchers.IO) {
+        val arr = JSONArray(http("https://nominatim.openstreetmap.org/search?format=jsonv2&limit=8&q=" + URLEncoder.encode(q, "UTF-8")))
+        (0 until arr.length()).map {
+            val o = arr.getJSONObject(it)
+            Place(o.getString("display_name"), LatLon(o.getString("lat").toDouble(), o.getString("lon").toDouble()))
+        }
+    }
+
+    suspend fun buildTrip(start: LatLon, destName: String, dest: LatLon, villages: Boolean): Trip = withContext(Dispatchers.IO) {
+        val json = JSONObject(http("https://router.project-osrm.org/route/v1/driving/${start.lon},${start.lat};${dest.lon},${dest.lat}?overview=full&geometries=geojson"))
+        if (json.optString("code") != "Ok") throw IOException("No road route found")
+        val r = json.getJSONArray("routes").getJSONObject(0)
+        val c = r.getJSONObject("geometry").getJSONArray("coordinates")
+        val raw = (0 until c.length()).map { val p = c.getJSONArray(it); LatLon(p.getDouble(1), p.getDouble(0)) }
+        val route = densify(raw, 200.0)
+        val cum = cumulative(route)
+        Trip(destName, dest, route, cum, r.getDouble("duration"), fetchStops(route, cum, villages), villages)
+    }
+
+    private fun fetchStops(route: List<LatLon>, cum: List<Double>, villages: Boolean): List<Stop> {
+        val samples = mutableListOf<LatLon>()
+        var next = 0.0
+        for (i in route.indices) if (cum[i] >= next) { samples.add(route[i]); next += 2000.0 }
+        samples.add(route.last())
+        val types = if (villages) "city|town|village" else "city|town"
+        val poly = samples.joinToString(",") { String.format(Locale.US, "%.5f,%.5f", it.lat, it.lon) }
+        val q = "[out:json][timeout:90];node[\"place\"~\"^($types)$\"](around:6000,$poly);out;"
+        var body: String? = null
+        for (u in OVERPASS) { body = runCatching { http(u, q) }.getOrNull(); if (body != null) break }
+        val els = JSONObject(body ?: throw IOException("Town lookup failed, try again")).getJSONArray("elements")
+        val found = mutableListOf<Stop>()
+        for (i in 0 until els.length()) {
+            val e = els.getJSONObject(i)
+            val tags = e.optJSONObject("tags") ?: continue
+            val name = tags.optString("name:en").ifBlank { tags.optString("name") }
+            if (name.isBlank()) continue
+            val type = tags.optString("place")
+            val p = LatLon(e.getDouble("lat"), e.getDouble("lon"))
+            val limit = when (type) { "city" -> 6000.0; "town" -> 3500.0; else -> 1500.0 }
+            var best = Double.MAX_VALUE; var bi = 0
+            for (j in route.indices step 2) { val d = haversine(p, route[j]); if (d < best) { best = d; bi = j } }
+            if (best <= limit) found.add(Stop(name, type, cum[bi]))
+        }
+        return found.sortedBy { it.along }.distinctBy { it.name }
+    }
+
+    private fun densify(pts: List<LatLon>, step: Double): List<LatLon> {
+        if (pts.size < 2) return pts
+        val out = mutableListOf(pts[0])
+        for (i in 1 until pts.size) {
+            val a = pts[i - 1]; val b = pts[i]
+            val d = haversine(a, b)
+            for (k in 1..(d / step).toInt()) {
+                val f = k * step / d
+                if (f < 1.0) out.add(LatLon(a.lat + (b.lat - a.lat) * f, a.lon + (b.lon - a.lon) * f))
+            }
+            out.add(b)
+        }
+        return out
+    }
+
+    private fun cumulative(r: List<LatLon>): List<Double> {
+        val out = ArrayList<Double>(r.size); var s = 0.0; out.add(0.0)
+        for (i in 1 until r.size) { s += haversine(r[i - 1], r[i]); out.add(s) }
+        return out
+    }
+
+    private fun http(url: String, form: String? = null): String {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.setRequestProperty("User-Agent", UA); c.connectTimeout = 15_000; c.readTimeout = 90_000
+        try {
+            if (form != null) {
+                c.requestMethod = "POST"; c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                c.outputStream.use { it.write(("data=" + URLEncoder.encode(form, "UTF-8")).toByteArray()) }
+            }
+            if (c.responseCode !in 200..299) throw IOException("Server error ${c.responseCode}")
+            return c.inputStream.bufferedReader().use { it.readText() }
+        } finally { c.disconnect() }
+    }
+}
