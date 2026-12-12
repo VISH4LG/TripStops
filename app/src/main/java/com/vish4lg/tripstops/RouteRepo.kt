@@ -28,17 +28,41 @@ object RouteRepo {
         }.distinctBy { it.name }
     }
 
-    suspend fun buildTrip(start: LatLon, destName: String, dest: LatLon, villages: Boolean): Trip = withContext(Dispatchers.IO) {
-        val json = JSONObject(http("https://router.project-osrm.org/route/v1/driving/${start.lon},${start.lat};${dest.lon},${dest.lat}?overview=full&geometries=geojson"))
+    data class RouteOption(val via: String, val distance: Double, val duration: Double, val route: List<LatLon>)
+
+    suspend fun routes(start: LatLon, dest: LatLon): List<RouteOption> = withContext(Dispatchers.IO) {
+        val json = JSONObject(http("https://router.project-osrm.org/route/v1/driving/${start.lon},${start.lat};${dest.lon},${dest.lat}?overview=full&geometries=geojson&alternatives=3&steps=true"))
         if (json.optString("code") != "Ok") throw IOException("No road route found")
-        val r = json.getJSONArray("routes").getJSONObject(0)
-        val c = r.getJSONObject("geometry").getJSONArray("coordinates")
-        val raw = (0 until c.length()).map { val p = c.getJSONArray(it); LatLon(p.getDouble(1), p.getDouble(0)) }
-        val route = densify(raw, 200.0)
+        val rs = json.getJSONArray("routes")
+        (0 until rs.length()).map { k ->
+            val r = rs.getJSONObject(k)
+            val c = r.getJSONObject("geometry").getJSONArray("coordinates")
+            val pts = (0 until c.length()).map { val p = c.getJSONArray(it); LatLon(p.getDouble(1), p.getDouble(0)) }
+            val roads = HashMap<String, Double>()
+            val legs = r.getJSONArray("legs")
+            for (l in 0 until legs.length()) {
+                val st = legs.getJSONObject(l).getJSONArray("steps")
+                for (i in 0 until st.length()) {
+                    val step = st.getJSONObject(i)
+                    val label = step.optString("ref").ifBlank { step.optString("name") }
+                    if (label.isNotBlank()) roads[label] = (roads[label] ?: 0.0) + step.optDouble("distance")
+                }
+            }
+            val via = roads.entries.sortedByDescending { it.value }.take(2).joinToString(", ") { it.key }.ifBlank { "unnamed roads" }
+            RouteOption(via, r.getDouble("distance"), r.getDouble("duration"), pts)
+        }
+    }
+
+    suspend fun buildTrip(o: RouteOption, destName: String, dest: LatLon, villages: Boolean): Trip = withContext(Dispatchers.IO) {
+        val route = densify(o.route, 200.0)
         val cum = cumulative(route)
         val stops = try { fetchStops(route, cum, villages) } catch (e: IOException) { fetchStopsNominatim(route, cum) }
-        Trip(destName, dest, route, cum, r.getDouble("duration"), stops, villages)
+        Trip(destName, dest, route, cum, o.duration, stops, villages)
     }
+
+    /** Used for re-routing: fastest route from the current position. */
+    suspend fun buildTrip(start: LatLon, destName: String, dest: LatLon, villages: Boolean): Trip =
+        buildTrip(routes(start, dest).first(), destName, dest, villages)
 
     private fun fetchStops(route: List<LatLon>, cum: List<Double>, villages: Boolean): List<Stop> {
         val samples = mutableListOf<LatLon>()
