@@ -21,7 +21,7 @@ object RouteRepo {
         (0 until arr.length()).map {
             val o = arr.getJSONObject(it)
             Place(o.getString("display_name"), LatLon(o.getString("lat").toDouble(), o.getString("lon").toDouble()))
-        }
+        }.distinctBy { it.name }
     }
 
     suspend fun buildTrip(start: LatLon, destName: String, dest: LatLon, villages: Boolean): Trip = withContext(Dispatchers.IO) {
@@ -41,14 +41,17 @@ object RouteRepo {
         for (i in route.indices) if (cum[i] >= next) { samples.add(route[i]); next += 2000.0 }
         samples.add(route.last())
         val types = if (villages) "city|town|village" else "city|town"
-        val poly = samples.joinToString(",") { String.format(Locale.US, "%.5f,%.5f", it.lat, it.lon) }
-        val q = "[out:json][timeout:90];node[\"place\"~\"^($types)$\"](around:6000,$poly);out;"
-        var body: String? = null
-        for (u in OVERPASS) { body = runCatching { http(u, q) }.getOrNull(); if (body != null) break }
-        val els = JSONObject(body ?: throw IOException("Town lookup failed, try again")).getJSONArray("elements")
+        val all = mutableListOf<JSONObject>()
+        val chunks = samples.chunked(25)
+        for ((ci, ch) in chunks.withIndex()) {
+            val pts = if (ci > 0) listOf(chunks[ci - 1].last()) + ch else ch
+            val poly = pts.joinToString(",") { String.format(Locale.US, "%.5f,%.5f", it.lat, it.lon) }
+            val q = "[out:json][timeout:60];node[\"place\"~\"^($types)$\"](around:5000,$poly);out;"
+            val arr = overpass(q).getJSONArray("elements")
+            for (i in 0 until arr.length()) all.add(arr.getJSONObject(i))
+        }
         val found = mutableListOf<Stop>()
-        for (i in 0 until els.length()) {
-            val e = els.getJSONObject(i)
+        for (e in all) {
             val tags = e.optJSONObject("tags") ?: continue
             val name = tags.optString("name:en").ifBlank { tags.optString("name") }
             if (name.isBlank()) continue
@@ -60,6 +63,17 @@ object RouteRepo {
             if (best <= limit) found.add(Stop(name, type, cum[bi]))
         }
         return found.sortedBy { it.along }.distinctBy { it.name }
+    }
+
+    private fun overpass(q: String): JSONObject {
+        repeat(2) { round ->
+            for (u in OVERPASS) {
+                val body = runCatching { http(u, q) }.getOrNull()?.trim()
+                if (body != null && body.startsWith("{")) return JSONObject(body)
+            }
+            if (round == 0) Thread.sleep(2000)
+        }
+        throw IOException("Town lookup server is busy, try again in a minute")
     }
 
     private fun densify(pts: List<LatLon>, step: Double): List<LatLon> {
