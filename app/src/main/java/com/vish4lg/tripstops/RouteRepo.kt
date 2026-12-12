@@ -15,8 +15,7 @@ object RouteRepo {
     private val OVERPASS = listOf(
         "https://overpass-api.de/api/interpreter",
         "https://overpass.private.coffee/api/interpreter",
-        "https://overpass.kumi.systems/api/interpreter",
-        "https://overpass.openstreetmap.fr/api/interpreter"
+        "https://overpass.kumi.systems/api/interpreter"
     )
 
     data class Place(val name: String, val pos: LatLon)
@@ -37,7 +36,8 @@ object RouteRepo {
         val raw = (0 until c.length()).map { val p = c.getJSONArray(it); LatLon(p.getDouble(1), p.getDouble(0)) }
         val route = densify(raw, 200.0)
         val cum = cumulative(route)
-        Trip(destName, dest, route, cum, r.getDouble("duration"), fetchStops(route, cum, villages), villages)
+        val stops = try { fetchStops(route, cum, villages) } catch (e: IOException) { fetchStopsNominatim(route, cum) }
+        Trip(destName, dest, route, cum, r.getDouble("duration"), stops, villages)
     }
 
     private fun fetchStops(route: List<LatLon>, cum: List<Double>, villages: Boolean): List<Stop> {
@@ -51,7 +51,7 @@ object RouteRepo {
         for ((ci, ch) in chunks.withIndex()) {
             val pts = if (ci > 0) listOf(chunks[ci - 1].last()) + ch else ch
             val poly = pts.joinToString(",") { String.format(Locale.US, "%.5f,%.5f", it.lat, it.lon) }
-            val q = "[out:json][timeout:60];node[\"place\"~\"^($types)$\"](around:5000,$poly);out;"
+            val q = "[out:json][timeout:30];node[\"place\"~\"^($types)$\"](around:5000,$poly);out;"
             val arr = overpass(q).getJSONArray("elements")
             for (i in 0 until arr.length()) all.add(arr.getJSONObject(i))
         }
@@ -70,9 +70,27 @@ object RouteRepo {
         return found.sortedBy { it.along }.distinctBy { it.name }
     }
 
+    /** Fallback when Overpass servers are unreachable: reverse-geocode every ~8 km via Nominatim (same host as search). */
+    private fun fetchStopsNominatim(route: List<LatLon>, cum: List<Double>): List<Stop> {
+        val out = mutableListOf<Stop>()
+        var next = 4000.0
+        var last = ""
+        for (i in route.indices) {
+            if (cum[i] < next) continue
+            next += 8000.0
+            val a = runCatching {
+                JSONObject(http("https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=12&addressdetails=1&lat=${route[i].lat}&lon=${route[i].lon}"))
+            }.getOrNull()?.optJSONObject("address")
+            Thread.sleep(1100)
+            val name = listOf("city", "town", "village", "municipality").map { a?.optString(it).orEmpty() }.firstOrNull { it.isNotBlank() } ?: continue
+            if (name != last) { out.add(Stop(name, "town", cum[i])); last = name }
+        }
+        return out.distinctBy { it.name }
+    }
+
     private fun overpass(q: String): JSONObject {
         var err = ""
-        repeat(2) { round ->
+        repeat(1) { round ->
             for (u in OVERPASS) {
                 try {
                     val body = http(u, q).trim()
@@ -113,7 +131,7 @@ object RouteRepo {
 
     private fun http(url: String, form: String? = null): String {
         val c = URL(url).openConnection() as HttpURLConnection
-        c.setRequestProperty("User-Agent", UA); c.setRequestProperty("Accept", "*/*"); c.connectTimeout = 15_000; c.readTimeout = 90_000
+        c.setRequestProperty("User-Agent", UA); c.setRequestProperty("Accept", "*/*"); c.setRequestProperty("Accept-Language", "en"); c.connectTimeout = 10_000; c.readTimeout = 40_000
         try {
             if (form != null) {
                 c.requestMethod = "POST"; c.doOutput = true
