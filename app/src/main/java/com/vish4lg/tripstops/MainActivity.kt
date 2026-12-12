@@ -92,9 +92,19 @@ class MainActivity : ComponentActivity() {
         val prefs = remember { getSharedPreferences("settings", MODE_PRIVATE) }
         var query by remember { mutableStateOf("") }
         var results by remember { mutableStateOf(emptyList<RouteRepo.Place>()) }
+        var options by remember { mutableStateOf(emptyList<RouteRepo.RouteOption>()) }
+        var picked by remember { mutableStateOf<RouteRepo.Place?>(null) }
         var villages by remember { mutableStateOf(prefs.getBoolean("villages", false)) }
         var busy by remember { mutableStateOf(false) }
         var msg by remember { mutableStateOf("") }
+
+        suspend fun begin(p: RouteRepo.Place, o: RouteRepo.RouteOption) {
+            msg = "Finding towns on your route…"
+            val trip = RouteRepo.buildTrip(o, p.name, p.pos, villages)
+            TripState.start(this@MainActivity, trip, keepHistory = false)
+            ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, TripService::class.java))
+            openMaps(p.pos)
+        }
 
         Column(Modifier.fillMaxSize().systemBarsPadding().padding(16.dp)) {
             Text("Trip Stops", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
@@ -105,7 +115,7 @@ class MainActivity : ComponentActivity() {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Button(enabled = !busy && query.isNotBlank(), onClick = {
                     scope.launch {
-                        busy = true; msg = ""
+                        busy = true; msg = ""; options = emptyList(); picked = null
                         try {
                             results = RouteRepo.search(query.trim())
                             if (results.isEmpty()) msg = "No places found"
@@ -122,23 +132,45 @@ class MainActivity : ComponentActivity() {
             }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 8.dp))
             if (msg.isNotBlank()) Text(msg, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(vertical = 8.dp))
-            LazyColumn {
-                items(results) { p ->
-                    Text(p.name, modifier = Modifier.fillMaxWidth().clickable(enabled = !busy) {
-                        scope.launch {
-                            busy = true; msg = "Getting your location…"
-                            try {
-                                val start = here() ?: throw IOException("Location unavailable — allow location and turn on GPS")
-                                msg = "Finding towns on your route…"
-                                val trip = RouteRepo.buildTrip(start, p.name, p.pos, villages)
-                                TripState.start(this@MainActivity, trip, keepHistory = false)
-                                ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, TripService::class.java))
-                                openMaps(p.pos)
-                            } catch (e: Exception) { msg = "Failed: ${e.message}" }
-                            busy = false
+
+            if (options.isNotEmpty()) {
+                Text("Choose route to ${picked?.name?.substringBefore(",")}", style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.padding(top = 8.dp, bottom = 4.dp))
+                LazyColumn {
+                    items(options.size) { i ->
+                        val o = options[i]
+                        Column(Modifier.fillMaxWidth().clickable(enabled = !busy) {
+                            scope.launch {
+                                busy = true
+                                try { begin(picked!!, o) } catch (e: Exception) { msg = "Failed: ${e.message}" }
+                                busy = false
+                            }
+                        }.padding(vertical = 12.dp)) {
+                            Text("Route ${i + 1}${if (i == 0) " (fastest)" else ""} · ${fmtKm(o.distance)} · ${fmtDur(o.duration)}",
+                                fontWeight = FontWeight.Bold)
+                            Text("via ${o.via}")
                         }
-                    }.padding(vertical = 12.dp))
-                    HorizontalDivider()
+                        HorizontalDivider()
+                    }
+                    item { TextButton(onClick = { options = emptyList(); picked = null; msg = "" }) { Text("← Change destination") } }
+                }
+            } else {
+                LazyColumn {
+                    items(results) { p ->
+                        Text(p.name, modifier = Modifier.fillMaxWidth().clickable(enabled = !busy) {
+                            scope.launch {
+                                busy = true; msg = "Getting your location…"
+                                try {
+                                    val start = here() ?: throw IOException("Location unavailable — allow location and turn on GPS")
+                                    msg = "Finding routes…"
+                                    val opts = RouteRepo.routes(start, p.pos)
+                                    if (opts.size == 1) begin(p, opts[0]) else { picked = p; options = opts; msg = "" }
+                                } catch (e: Exception) { msg = "Failed: ${e.message}" }
+                                busy = false
+                            }
+                        }.padding(vertical = 12.dp))
+                        HorizontalDivider()
+                    }
                 }
             }
         }
