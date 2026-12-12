@@ -24,3 +24,8 @@ fun haversine(a: LatLon, b: LatLon): Double {
 
 fun fmtKm(m: Double): String =
     if (m < 1000) String.format(Locale.US, "%.1f km", m / 1000) else "${(m / 1000).roundToInt()} km"
+
+fun fmtDur(sec: Double): String {
+    val m = (sec / 60).roundToInt()
+    return if (m >= 60) "${m / 60} h ${m % 60} min" else "$m min"
+}
